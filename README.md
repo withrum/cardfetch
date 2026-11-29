@@ -34,6 +34,7 @@
 
 ## Установка и сборка
 
+### Сборка через cargo
 Требуется [Rust](https://rustup.rs/) и шрифт с поддержкой [Nerd Fonts](https://www.nerdfonts.com/).
 
 ```bash
@@ -41,11 +42,20 @@
 git clone https://github.com/withrum/cardfetch.git
 cd cardfetch
 
-# Сборка оптимизированного бинарника
+# Сборка бинарника
 cargo build --release
 
-# Либо прямая установка в систему (~/.cargo/bin)
+# Или прямая установка в систему
 cargo install --path .
+```
+### Запуск в Docker
+
+```bash
+# Сборка образа
+docker build -t cardfetch .
+
+# Запуск контейнера
+docker run --rm cardfetch
 ```
 
 ## Флаги
