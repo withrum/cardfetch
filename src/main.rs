@@ -22,8 +22,8 @@ fn print_help() {
                            [black, red, green, yellow, blue, magenta, purple, cyan, white, gray, grey, dim]
     \x1b[36m-s, --style <style>\x1b[0m    Border style
                            [rounded, sharp, double, heavy, ascii, none]
-    \x1b[36m-m, --modules <list>\x1b[0m   Comma-separated modules to display
-                           [os, kernel, uptime, wm, shell, terminal, cpu, pkgs, memory, disk, battery, ip, load]
+    \x1b[36m-m, --modules <list>\x1b[0m   Modules to display (comma/space separated, or 'all')
+                           [all, os, kernel, uptime, wm, shell, terminal, cpu, pkgs, memory, disk, battery, ip, load]
     \x1b[36m-d, --disk <path>\x1b[0m      Mount path for disk usage (default: /)
     \x1b[36m-c, --config <path>\x1b[0m    Path to config file (default: ~/.config/cardfetch/config)
     \x1b[36m-t, --no-title\x1b[0m         Hide user@host title header

@@ -119,6 +119,24 @@ impl Module {
             Module::Disk,
         ]
     }
+
+    pub fn all_modules() -> Vec<Module> {
+        vec![
+            Module::Os,
+            Module::Kernel,
+            Module::Uptime,
+            Module::Wm,
+            Module::Shell,
+            Module::Terminal,
+            Module::Cpu,
+            Module::Packages,
+            Module::Memory,
+            Module::Disk,
+            Module::Battery,
+            Module::Ip,
+            Module::Load,
+        ]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,16 +191,20 @@ fn parse_bool(s: &str) -> Option<bool> {
 
 pub fn parse_modules_list(s: &str) -> Result<Vec<Module>, String> {
     let mut modules = Vec::new();
-    for part in s.split(',') {
+    for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
+            modules.extend(Module::all_modules());
             continue;
         }
         match Module::parse(trimmed) {
             Some(m) => modules.push(m),
             None => {
                 return Err(format!(
-                    "unknown module '{}' (valid: os, kernel, uptime, wm, shell, terminal, cpu, pkgs, memory, disk, battery, ip, load)",
+                    "unknown module '{}' (valid: all, os, kernel, uptime, wm, shell, terminal, cpu, pkgs, memory, disk, battery, ip, load)",
                     trimmed
                 ));
             }
@@ -426,15 +448,29 @@ pub fn parse_cli(
                 config.disk_path = val.to_string();
             }
             "-m" | "--modules" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| format!("option '{}' requires a module list", arg))?;
-                config.modules = parse_modules_list(val)?;
+                let mut parts = Vec::new();
+                while let Some(next) = args.get(i + 1) {
+                    if next.starts_with('-') {
+                        break;
+                    }
+                    i += 1;
+                    parts.push(next.as_str());
+                }
+                if parts.is_empty() {
+                    return Err(format!("option '{}' requires a module list", arg));
+                }
+                config.modules = parse_modules_list(&parts.join(","))?;
             }
             a if a.starts_with("--modules=") => {
-                let val = &a["--modules=".len()..];
-                config.modules = parse_modules_list(val)?;
+                let mut parts = vec![&a["--modules=".len()..]];
+                while let Some(next) = args.get(i + 1) {
+                    if next.starts_with('-') {
+                        break;
+                    }
+                    i += 1;
+                    parts.push(next.as_str());
+                }
+                config.modules = parse_modules_list(&parts.join(","))?;
             }
             "-c" | "--config" => {
                 i += 1;
@@ -599,6 +635,66 @@ mod tests {
             .is_err()
         );
         assert!(parse_cli(&s(&["cardfetch", "--disk="]), &mut cfg, None, false, true).is_err());
+    }
+
+    #[test]
+    fn cli_modules_flexible_separators_and_all() {
+        let mut cfg = CardConfig::default();
+        parse_cli(
+            &s(&["cardfetch", "-m", "os,", "kernel,", "cpu", "-b", "cyan"]),
+            &mut cfg,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.modules, vec![Module::Os, Module::Kernel, Module::Cpu]);
+        assert_eq!(cfg.border_color, BorderColor::Cyan);
+
+        let mut cfg2 = CardConfig::default();
+        parse_cli(
+            &s(&["cardfetch", "-m", "os", "kernel", "cpu"]),
+            &mut cfg2,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg2.modules, vec![Module::Os, Module::Kernel, Module::Cpu]);
+
+        let mut cfg3 = CardConfig::default();
+        parse_cli(
+            &s(&["cardfetch", "--modules=os,", "kernel"]),
+            &mut cfg3,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg3.modules, vec![Module::Os, Module::Kernel]);
+
+        let mut cfg4 = CardConfig::default();
+        parse_cli(
+            &s(&["cardfetch", "-m", "all"]),
+            &mut cfg4,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg4.modules, Module::all_modules());
+
+        let mut cfg5 = CardConfig::default();
+        assert!(
+            parse_cli(
+                &s(&["cardfetch", "-m", "-b", "cyan"]),
+                &mut cfg5,
+                None,
+                false,
+                true,
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ docker run --rm -t cardfetch
 
 - `-b, --border <color>` — цвет рамки (`black`, `red`, `green`, `yellow`, `blue`, `magenta`, `purple`, `cyan`, `white`, `gray`, `grey`, `dim`).
 - `-s, --style <style>` — стиль рамки (`rounded`, `sharp`, `double`, `heavy`, `ascii`, `none`).
-- `-m, --modules <list>` — список модулей через запятую (`os`, `kernel`, `uptime`, `wm`, `shell`, `terminal`, `cpu`, `pkgs`, `memory`, `disk`, `battery`, `ip`, `load`).
+- `-m, --modules <list>` — список модулей через запятую или пробел, либо `all` (`os`, `kernel`, `uptime`, `wm`, `shell`, `terminal`, `cpu`, `pkgs`, `memory`, `disk`, `battery`, `ip`, `load`).
 - `-d, --disk <path>` — точка монтирования для модуля `disk` (по умолчанию `/`).
 - `-c, --config <path>` — путь к конфиг-файлу (по умолчанию `~/.config/cardfetch/config`).
 - `-t, --no-title` — скрыть заголовок `user@host`.

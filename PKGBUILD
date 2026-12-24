@@ -1,6 +1,6 @@
 # Maintainer: withrum
 pkgname=cardfetch
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="A fast and minimalist system information card CLI tool"
 arch=('x86_64' 'aarch64')
