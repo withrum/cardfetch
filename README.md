@@ -41,11 +41,20 @@
 git clone https://github.com/withrum/cardfetch.git
 cd cardfetch
 
-# Сборка оптимизированного бинарника
+# Сборка бинарника
 cargo build --release
 
-# Либо прямая установка в систему (~/.cargo/bin)
+# Или прямая установка в систему
 cargo install --path .
+```
+### Запуск в Docker
+
+```bash
+# Сборка образа
+docker build -t cardfetch .
+
+# Запуск контейнера
+docker run --rm cardfetch
 ```
 
 ### Arch Linux (AUR `PKGBUILD`)
