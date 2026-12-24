@@ -1,12 +1,24 @@
-use std::ffi::CString;
+use crate::config::Module;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::mem::MaybeUninit;
+use std::net::Ipv4Addr;
 use std::path::Path;
+use std::process::Command;
+use std::ptr;
 
 pub struct Distro {
     pub name: String,
     pub icon: &'static str,
     pub ansi_color: u8, // ANSI color code 1..7
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UsageInfo {
+    pub used_gib: f64,
+    pub total_gib: f64,
+    pub pct: f64,
 }
 
 pub struct SystemInfo {
@@ -17,22 +29,90 @@ pub struct SystemInfo {
     pub uptime: String,
     pub wm: String,
     pub shell: String,
-    pub memory: String,
-    pub disk: String,
+    pub terminal: String,
+    pub cpu: String,
     pub packages: String,
+    pub memory: Option<UsageInfo>,
+    pub disk: Option<UsageInfo>,
+    pub battery: Option<String>,
+    pub ip: String,
+    pub load: String,
 }
 
 impl SystemInfo {
-    pub fn collect() -> Self {
+    pub fn collect(modules: &[Module], disk_path: &str, collect_all: bool) -> Self {
+        let need = |m: Module| collect_all || modules.contains(&m);
+
         let (user, host) = get_user_and_host();
-        let distro = get_distro();
-        let kernel = get_kernel();
-        let uptime = get_uptime();
-        let wm = get_wm();
-        let shell = get_shell();
-        let memory = get_memory();
-        let disk = get_disk();
-        let packages = get_packages();
+        let distro = if need(Module::Os) {
+            get_distro()
+        } else {
+            Distro {
+                name: String::new(),
+                icon: "󰌽",
+                ansi_color: 4,
+            }
+        };
+        let kernel = if need(Module::Kernel) {
+            get_kernel()
+        } else {
+            String::new()
+        };
+        let uptime = if need(Module::Uptime) {
+            get_uptime()
+        } else {
+            String::new()
+        };
+        let wm = if need(Module::Wm) {
+            get_wm()
+        } else {
+            String::new()
+        };
+        let shell = if need(Module::Shell) {
+            get_shell()
+        } else {
+            String::new()
+        };
+        let terminal = if need(Module::Terminal) {
+            get_terminal()
+        } else {
+            String::new()
+        };
+        let cpu = if need(Module::Cpu) {
+            get_cpu()
+        } else {
+            String::new()
+        };
+        let packages = if need(Module::Packages) {
+            get_packages()
+        } else {
+            String::new()
+        };
+        let memory = if need(Module::Memory) {
+            get_memory()
+        } else {
+            None
+        };
+        let disk = if need(Module::Disk) {
+            get_disk(disk_path)
+        } else {
+            None
+        };
+        let battery = if need(Module::Battery) {
+            get_battery()
+        } else {
+            None
+        };
+        let ip = if need(Module::Ip) {
+            get_local_ip()
+        } else {
+            String::new()
+        };
+        let load = if need(Module::Load) {
+            get_load()
+        } else {
+            String::new()
+        };
 
         SystemInfo {
             user,
@@ -42,9 +122,14 @@ impl SystemInfo {
             uptime,
             wm,
             shell,
+            terminal,
+            cpu,
+            packages,
             memory,
             disk,
-            packages,
+            battery,
+            ip,
+            load,
         }
     }
 }
@@ -62,32 +147,51 @@ fn get_user_and_host() -> (String, String) {
     (user, host)
 }
 
-fn get_distro() -> Distro {
+fn parse_os_release(content: &str) -> (Option<String>, Option<String>, String, String) {
     let mut pretty_name = None;
     let mut name = None;
     let mut id = None;
     let mut id_like = None;
 
-    let os_release_paths = ["/etc/os-release", "/usr/lib/os-release"];
-    for path in os_release_paths {
-        if let Ok(content) = fs::read_to_string(path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    match k {
-                        "PRETTY_NAME" => pretty_name = Some(v.to_string()),
-                        "NAME" => name = Some(v.to_string()),
-                        "ID" => id = Some(v.to_lowercase()),
-                        "ID_LIKE" => id_like = Some(v.to_lowercase()),
-                        _ => {}
-                    }
-                }
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            match k {
+                "PRETTY_NAME" => pretty_name = Some(v.to_string()),
+                "NAME" => name = Some(v.to_string()),
+                "ID" => id = Some(v.to_lowercase()),
+                "ID_LIKE" => id_like = Some(v.to_lowercase()),
+                _ => {}
             }
+        }
+    }
+
+    (
+        pretty_name,
+        name,
+        id.unwrap_or_default(),
+        id_like.unwrap_or_default(),
+    )
+}
+
+fn get_distro() -> Distro {
+    let mut pretty_name = None;
+    let mut name = None;
+    let mut id_str = String::new();
+    let mut like_str = String::new();
+
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(content) = fs::read_to_string(path) {
+            let (p, n, id, like) = parse_os_release(&content);
+            pretty_name = p;
+            name = n;
+            id_str = id;
+            like_str = like;
             if pretty_name.is_some() || name.is_some() {
                 break;
             }
@@ -95,9 +199,6 @@ fn get_distro() -> Distro {
     }
 
     let os_name = pretty_name.or(name).unwrap_or_else(|| "Linux".to_string());
-    let id_str = id.unwrap_or_default();
-    let like_str = id_like.unwrap_or_default();
-
     let (icon, ansi_color) = match_distro_icon(&id_str, &like_str);
 
     Distro {
@@ -108,88 +209,90 @@ fn get_distro() -> Distro {
 }
 
 /// Static distro lookup table: (keyword, nerd-font icon, ANSI color 1-7).
-///
-/// Matched via substring search against `id` and `id_like` from /etc/os-release.
-/// Stored entirely in .rodata — zero heap allocation, O(n) scan of ~50 entries.
-/// More specific entries come before their family parents (e.g. CachyOS before Arch).
 const DISTRO_TABLE: &[(&str, &str, u8)] = &[
-    // ── Arch-family (specific first) ─────────────────────────────────────────
-    ("endeavouros", "", 5), // EndeavourOS
-    ("cachyos", "󰣇", 6), // CachyOS — no dedicated glyph, use Arch
-    ("garuda", "󰱫", 1), // Garuda
-    ("artix", "󰣄", 6), // Artix
-    ("manjaro", "󱘊", 2), // Manjaro
-    ("arcolinux", "󰣅", 4), // ArcoLinux
-    ("archlabs", "󰣆", 6), // ArchLabs
-    ("arch", "󰣇", 6), // Arch Linux (also id_like=arch)
-    // ── Ubuntu-family ─────────────────────────────────────────────────────────
-    ("bazzite", "󰣛", 4), // Bazzite (Fedora-based)
-    ("nobara", "󰣛", 1), // Nobara (Fedora-based)
-    ("pop", "󰣡", 6), // Pop!_OS
-    ("mint", "󰣭", 2), // Linux Mint
-    ("elementary", "󰣥", 4), // elementary OS
-    ("zorin", "󰴀", 4), // Zorin OS
-    ("lubuntu", "󰕈", 4), // Lubuntu
-    ("kubuntu", "󰕈", 4), // Kubuntu
-    ("xubuntu", "󰕈", 3), // Xubuntu
-    ("ubuntu", "󰕈", 3), // Ubuntu
-    // ── Debian-family ────────────────────────────────────────────────────────
-    ("kali", "󰠲", 4), // Kali Linux
-    ("parrot", "󰠲", 6), // Parrot OS
-    ("mx", "󰣚", 1), // MX Linux
-    ("devuan", "󰣚", 1), // Devuan
-    ("raspberry", "󰣚", 1), // Raspberry Pi OS
-    ("debian", "󰣚", 1), // Debian
-    // ── Fedora / RHEL-family ──────────────────────────────────────────────────
-    ("fedora", "󰣛", 4), // Fedora
-    ("rhel", "󱄛", 1), // RHEL
-    ("centos", "󰳸", 3), // CentOS
-    ("rocky", "󱄛", 2), // Rocky Linux
-    ("almalinux", "󱄛", 3), // AlmaLinux
-    ("alma", "󱄛", 3), // AlmaLinux (alt id)
-    ("oracle", "󱄛", 1), // Oracle Linux
-    ("scientific", "󱄛", 1), // Scientific Linux
-    // ── SUSE-family ───────────────────────────────────────────────────────────
-    ("opensuse", "󰣧", 2), // openSUSE
-    ("suse", "󰣧", 2), // SUSE Enterprise
-    // ── NixOS ─────────────────────────────────────────────────────────────────
-    ("nixos", "󱄅", 6), // NixOS
-    // ── Void Linux ────────────────────────────────────────────────────────────
-    ("void", "󰣝", 2), // Void Linux
-    // ── Alpine ────────────────────────────────────────────────────────────────
-    ("alpine", "󰣠", 4), // Alpine Linux
-    // ── Gentoo / Funtoo ───────────────────────────────────────────────────────
-    ("funtoo", "󰣨", 5), // Funtoo
-    ("gentoo", "󰣨", 5), // Gentoo
-    // ── Slackware ─────────────────────────────────────────────────────────────
-    ("slackware", "󰣰", 4), // Slackware
-    // ── Solus ─────────────────────────────────────────────────────────────────
-    ("solus", "󰣯", 4), // Solus
-    // ── Deepin ───────────────────────────────────────────────────────────────
-    ("deepin", "󰣣", 4), // Deepin
-    // ── Mageia / OpenMandriva ─────────────────────────────────────────────────
-    ("mageia", "󰣬", 4), // Mageia
-    ("openmandriva", "󰣬", 4), // OpenMandriva
-    // ── Clear Linux ───────────────────────────────────────────────────────────
-    ("clear-linux", "󰣇", 6), // Clear Linux
-    // ── Tails ────────────────────────────────────────────────────────────────
-    ("tails", "󰠲", 5), // Tails
-    // ── Whonix ───────────────────────────────────────────────────────────────
-    ("whonix", "󰠲", 4), // Whonix
-    // ── Bedrock Linux ────────────────────────────────────────────────────────
-    ("bedrock", "󰌽", 7), // Bedrock Linux
-    // ── Generic Linux fallback ───────────────────────────────────────────────
-    ("linux", "󰌽", 4), // Generic Linux
+    // Arch-family
+    ("endeavouros", "", 5),
+    ("cachyos", "󰣇", 6),
+    ("garuda", "󰱫", 1),
+    ("artix", "󰣄", 6),
+    ("manjaro", "󱘊", 2),
+    ("arcolinux", "󰣅", 4),
+    ("archlabs", "󰣆", 6),
+    ("arch", "󰣇", 6),
+    // Fedora-based / Ubuntu-family
+    ("bazzite", "󰣛", 4),
+    ("nobara", "󰣛", 1),
+    ("pop", "󰣡", 6),
+    ("mint", "󰣭", 2),
+    ("elementary", "󰣥", 4),
+    ("zorin", "󰴀", 4),
+    ("lubuntu", "󰕈", 4),
+    ("kubuntu", "󰕈", 4),
+    ("xubuntu", "󰕈", 3),
+    ("ubuntu", "󰕈", 3),
+    // Debian-family
+    ("kali", "󰠲", 4),
+    ("parrot", "󰠲", 6),
+    ("mx", "󰣚", 1),
+    ("devuan", "󰣚", 1),
+    ("raspberry", "󰣚", 1),
+    ("debian", "󰣚", 1),
+    // Fedora / RHEL-family
+    ("fedora", "󰣛", 4),
+    ("rhel", "󱄛", 1),
+    ("centos", "󰳸", 3),
+    ("rocky", "󱄛", 2),
+    ("almalinux", "󱄛", 3),
+    ("alma", "󱄛", 3),
+    ("oracle", "󱄛", 1),
+    ("scientific", "󱄛", 1),
+    // SUSE-family
+    ("opensuse", "󰣧", 2),
+    ("suse", "󰣧", 2),
+    // Other
+    ("nixos", "󱄅", 6),
+    ("void", "󰣝", 2),
+    ("alpine", "󰣠", 4),
+    ("funtoo", "󰣨", 5),
+    ("gentoo", "󰣨", 5),
+    ("slackware", "󰣰", 4),
+    ("solus", "󰣯", 4),
+    ("deepin", "󰣣", 4),
+    ("mageia", "󰣬", 4),
+    ("openmandriva", "󰣬", 4),
+    ("clear-linux", "󰣇", 6),
+    ("tails", "󰠲", 5),
+    ("whonix", "󰠲", 4),
+    ("bedrock", "󰌽", 7),
+    ("linux", "󰌽", 4),
 ];
 
 fn match_distro_icon(id: &str, id_like: &str) -> (&'static str, u8) {
-    for &(keyword, icon, color) in DISTRO_TABLE {
-        if id.contains(keyword) || id_like.contains(keyword) {
-            return (icon, color);
+    // 1. Exact ID match
+    if !id.is_empty() {
+        for &(keyword, icon, color) in DISTRO_TABLE {
+            if id == keyword {
+                return (icon, color);
+            }
+        }
+        // 2. Substring ID match
+        for &(keyword, icon, color) in DISTRO_TABLE {
+            if id.contains(keyword) {
+                return (icon, color);
+            }
         }
     }
-    ("󰌽", 4) // Generic Linux fallback
+    // 3. Fallback to ID_LIKE match
+    if !id_like.is_empty() {
+        for &(keyword, icon, color) in DISTRO_TABLE {
+            if id_like.contains(keyword) {
+                return (icon, color);
+            }
+        }
+    }
+    ("󰌽", 4)
 }
+
 fn get_kernel() -> String {
     if let Ok(content) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         let k = content.trim();
@@ -198,44 +301,30 @@ fn get_kernel() -> String {
         }
     }
 
-    // Fallback: libc uname
     let mut uts = MaybeUninit::<libc::utsname>::uninit();
     if unsafe { libc::uname(uts.as_mut_ptr()) } == 0 {
         let uts = unsafe { uts.assume_init() };
-        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
-        if let Ok(s) = release.to_str() {
-            if !s.is_empty() {
-                return s.to_string();
-            }
+        let release = unsafe { CStr::from_ptr(uts.release.as_ptr()) };
+        if let Ok(s) = release.to_str()
+            && !s.is_empty()
+        {
+            return s.to_string();
         }
     }
 
     "unknown".to_string()
 }
 
-fn get_uptime() -> String {
-    let content = match fs::read_to_string("/proc/uptime") {
-        Ok(c) => c,
-        Err(_) => return "unknown".to_string(),
-    };
-
-    let first_token = match content.split_whitespace().next() {
-        Some(t) => t,
-        None => return "unknown".to_string(),
-    };
-
-    let sec: f64 = match first_token.parse() {
-        Ok(s) => s,
-        Err(_) => return "unknown".to_string(),
-    };
-
+fn parse_uptime(content: &str) -> Option<String> {
+    let first_token = content.split_whitespace().next()?;
+    let sec: f64 = first_token.parse().ok()?;
     let total_secs = sec as u64;
     let days = total_secs / 86400;
     let hours = (total_secs % 86400) / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
 
-    if days > 0 {
+    Some(if days > 0 {
         format!("{}d {}h {}m", days, hours, mins)
     } else if hours > 0 {
         format!("{}h {}m", hours, mins)
@@ -243,11 +332,17 @@ fn get_uptime() -> String {
         format!("{}m", mins)
     } else {
         format!("{}s", secs)
-    }
+    })
+}
+
+fn get_uptime() -> String {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|c| parse_uptime(&c))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn get_wm() -> String {
-    // 1. Wayland specific env vars
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
         return "Hyprland".to_string();
     }
@@ -261,37 +356,32 @@ fn get_wm() -> String {
         return "wayfire".to_string();
     }
 
-    // 2. XDG_CURRENT_DESKTOP
     if let Ok(val) = std::env::var("XDG_CURRENT_DESKTOP") {
         let clean = val.trim();
         if !clean.is_empty() {
-            // Might be colon-separated, e.g. "ubuntu:GNOME"
-            let primary = clean.split(':').last().unwrap_or(clean).trim();
+            let primary = clean.split(':').next_back().unwrap_or(clean).trim();
             if !primary.is_empty() && !primary.eq_ignore_ascii_case("x-generic") {
                 return format_wm_name(primary);
             }
         }
     }
 
-    // 3. DESKTOP_SESSION
     if let Ok(val) = std::env::var("DESKTOP_SESSION") {
         let clean = val.trim();
         if !clean.is_empty() && !clean.eq_ignore_ascii_case("default") {
-            let base = clean.split('/').last().unwrap_or(clean);
+            let base = clean.split('/').next_back().unwrap_or(clean);
             return format_wm_name(base);
         }
     }
 
-    // 4. WINDOWMANAGER
     if let Ok(val) = std::env::var("WINDOWMANAGER") {
         let clean = val.trim();
         if !clean.is_empty() {
-            let base = clean.split('/').last().unwrap_or(clean);
+            let base = clean.split('/').next_back().unwrap_or(clean);
             return format_wm_name(base);
         }
     }
 
-    // 5. Scan /proc for known WMs
     if let Some(wm) = find_wm_from_proc() {
         return format_wm_name(&wm);
     }
@@ -326,10 +416,31 @@ fn format_wm_name(raw: &str) -> String {
 
 fn find_wm_from_proc() -> Option<String> {
     let known_wms = [
-        "niri", "hyprland", "sway", "river", "wayfire", "labwc", "weston",
-        "i3", "bspwm", "dwm", "awesome", "xmonad", "openbox", "qtile",
-        "fluxbox", "herbstluftwm", "spectrwm", "compiz", "mutter",
-        "kwin_wayland", "kwin_x11", "kwin", "enlightenment", "pekwm", "icewm",
+        "niri",
+        "hyprland",
+        "sway",
+        "river",
+        "wayfire",
+        "labwc",
+        "weston",
+        "i3",
+        "bspwm",
+        "dwm",
+        "awesome",
+        "xmonad",
+        "openbox",
+        "qtile",
+        "fluxbox",
+        "herbstluftwm",
+        "spectrwm",
+        "compiz",
+        "mutter",
+        "kwin_wayland",
+        "kwin_x11",
+        "kwin",
+        "enlightenment",
+        "pekwm",
+        "icewm",
     ];
 
     let proc_dir = fs::read_dir("/proc").ok()?;
@@ -352,38 +463,147 @@ fn find_wm_from_proc() -> Option<String> {
     None
 }
 
+fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
 fn get_shell() -> String {
     if let Ok(val) = std::env::var("SHELL") {
         let clean = val.trim();
         if !clean.is_empty() {
-            let name = clean.split('/').last().unwrap_or(clean);
+            let name = clean.split('/').next_back().unwrap_or(clean);
             return name.to_string();
         }
     }
 
-    // Fallback: check parent process comm
-    if let Ok(stat) = fs::read_to_string("/proc/self/stat") {
-        let fields: Vec<&str> = stat.split_whitespace().collect();
-        if fields.len() > 3 {
-            let ppid = fields[3];
-            if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", ppid)) {
-                let clean = comm.trim();
-                if !clean.is_empty() {
-                    return clean.to_string();
-                }
-            }
+    if let Ok(stat) = fs::read_to_string("/proc/self/stat")
+        && let Some(ppid) = parse_ppid_from_stat(&stat)
+        && let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", ppid))
+    {
+        let clean = comm.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
         }
     }
 
     "unknown".to_string()
 }
 
-fn get_memory() -> String {
-    let content = match fs::read_to_string("/proc/meminfo") {
-        Ok(c) => c,
-        Err(_) => return "unknown".to_string(),
-    };
+fn get_terminal() -> String {
+    if let Ok(val) = std::env::var("TERM_PROGRAM") {
+        let clean = val.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    if std::env::var("KITTY_WINDOW_ID").is_ok() {
+        return "kitty".to_string();
+    }
+    if std::env::var("ALACRITTY_SOCKET").is_ok() {
+        return "Alacritty".to_string();
+    }
+    if std::env::var("GHOSTTY_RESOURCES_DIR").is_ok() {
+        return "Ghostty".to_string();
+    }
+    if std::env::var("WEZTERM_EXECUTABLE").is_ok() {
+        return "WezTerm".to_string();
+    }
+    if std::env::var("KONSOLE_VERSION").is_ok() {
+        return "Konsole".to_string();
+    }
+    if std::env::var("GNOME_TERMINAL_SCREEN").is_ok() {
+        return "GNOME Terminal".to_string();
+    }
+    if std::env::var("WT_SESSION").is_ok() {
+        return "Windows Terminal".to_string();
+    }
 
+    // Walk up the parent chain in /proc skipping shells and multiplexers
+    const SKIP: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "nu",
+        "elvish",
+        "tmux",
+        "screen",
+        "tmux: server",
+        "cardfetch",
+        "sudo",
+        "login",
+    ];
+    let mut pid = fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| parse_ppid_from_stat(&s));
+    for _ in 0..8 {
+        let Some(cur) = pid else { break };
+        if cur <= 1 {
+            break;
+        }
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", cur)) {
+            let name = comm.trim();
+            if !name.is_empty() && !SKIP.iter().any(|&s| name.eq_ignore_ascii_case(s)) {
+                return name.to_string();
+            }
+        }
+        pid = fs::read_to_string(format!("/proc/{}/stat", cur))
+            .ok()
+            .and_then(|s| parse_ppid_from_stat(&s));
+    }
+
+    if let Ok(term) = std::env::var("TERM") {
+        let clean = term.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+
+    "unknown".to_string()
+}
+
+fn parse_cpuinfo(content: &str) -> Option<String> {
+    let mut model: Option<String> = None;
+    let mut threads: usize = 0;
+
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key == "processor" {
+                threads += 1;
+            } else if key == "model name" && model.is_none() {
+                let raw = v.trim();
+                let cleaned = raw
+                    .replace("(R)", "")
+                    .replace("(TM)", "")
+                    .replace("(tm)", "")
+                    .replace("(r)", "");
+                let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    model = Some(collapsed);
+                }
+            }
+        }
+    }
+
+    let model_name = model?;
+    if threads > 0 {
+        Some(format!("{} ({})", model_name, threads))
+    } else {
+        Some(model_name)
+    }
+}
+
+fn get_cpu() -> String {
+    fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|c| parse_cpuinfo(&c))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn parse_meminfo(content: &str) -> Option<UsageInfo> {
     let mut mem_total_kb: Option<u64> = None;
     let mut mem_avail_kb: Option<u64> = None;
     let mut mem_free_kb: Option<u64> = None;
@@ -395,7 +615,10 @@ fn get_memory() -> String {
     for line in content.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
-            let v_num = v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+            let v_num = v
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok());
             match k {
                 "MemTotal" => mem_total_kb = v_num,
                 "MemAvailable" => mem_avail_kb = v_num,
@@ -409,11 +632,7 @@ fn get_memory() -> String {
         }
     }
 
-    let total_kb = match mem_total_kb {
-        Some(t) if t > 0 => t,
-        _ => return "unknown".to_string(),
-    };
-
+    let total_kb = mem_total_kb.filter(|&t| t > 0)?;
     let avail_kb = mem_avail_kb.unwrap_or_else(|| {
         let free = mem_free_kb.unwrap_or(0);
         let buffers = buffers_kb.unwrap_or(0);
@@ -424,127 +643,270 @@ fn get_memory() -> String {
     });
 
     let used_kb = total_kb.saturating_sub(avail_kb);
-
     let total_gib = total_kb as f64 / 1_048_576.0;
     let used_gib = used_kb as f64 / 1_048_576.0;
     let pct = (used_kb as f64 / total_kb as f64) * 100.0;
 
-    format!("{:.2} GiB / {:.2} GiB ({:.0}%)", used_gib, total_gib, pct)
+    Some(UsageInfo {
+        used_gib,
+        total_gib,
+        pct,
+    })
 }
 
-fn get_disk() -> String {
-    let path = match CString::new("/") {
-        Ok(p) => p,
-        Err(_) => return "unknown".to_string(),
-    };
+fn get_memory() -> Option<UsageInfo> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|c| parse_meminfo(&c))
+}
 
+fn get_disk(mount_path: &str) -> Option<UsageInfo> {
+    let path = CString::new(mount_path).ok()?;
     let mut stat = MaybeUninit::<libc::statvfs>::uninit();
     let res = unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) };
     if res != 0 {
-        return "unknown".to_string();
+        return None;
     }
 
     let stat = unsafe { stat.assume_init() };
-    let frsize = stat.f_frsize as u64;
-    let total_bytes = (stat.f_blocks as u64) * frsize;
-    let free_bytes = (stat.f_bfree as u64) * frsize;
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let free_bytes = stat.f_bfree.saturating_mul(frsize);
 
     if total_bytes == 0 {
-        return "unknown".to_string();
+        return None;
     }
 
     let used_bytes = total_bytes.saturating_sub(free_bytes);
-
     let total_gib = total_bytes as f64 / 1_073_741_824.0;
     let used_gib = used_bytes as f64 / 1_073_741_824.0;
     let pct = (used_bytes as f64 / total_bytes as f64) * 100.0;
 
-    format!("{:.1} GiB / {:.1} GiB ({:.0}%)", used_gib, total_gib, pct)
+    Some(UsageInfo {
+        used_gib,
+        total_gib,
+        pct,
+    })
+}
+
+fn get_battery() -> Option<String> {
+    let dir = fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut names: Vec<String> = dir
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("BAT").then_some(name)
+        })
+        .collect();
+    names.sort();
+
+    for name in names {
+        let base = Path::new("/sys/class/power_supply").join(&name);
+        if let Ok(cap) = fs::read_to_string(base.join("capacity")) {
+            let cap = cap.trim();
+            if cap.is_empty() {
+                continue;
+            }
+            let status = fs::read_to_string(base.join("status"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Some(match status {
+                Some(st) => format!("{}% ({})", cap, st),
+                None => format!("{}%", cap),
+            });
+        }
+    }
+    None
+}
+
+fn get_local_ip() -> String {
+    let mut ifap: *mut libc::ifaddrs = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return "unknown".to_string();
+    }
+
+    let mut result = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let is_up = (flags & libc::IFF_UP) != 0;
+        let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+        if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                result = Some(ip.to_string());
+                break;
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    unsafe { libc::freeifaddrs(ifap) };
+    result.unwrap_or_else(|| "unknown".to_string())
+}
+
+fn parse_loadavg(content: &str) -> Option<String> {
+    let mut it = content.split_whitespace();
+    let l1 = it.next()?;
+    let l5 = it.next()?;
+    let l15 = it.next()?;
+    Some(format!("{}, {}, {}", l1, l5, l15))
+}
+
+fn get_load() -> String {
+    fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|c| parse_loadavg(&c))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn parse_dpkg_status(content: &[u8]) -> usize {
+    const NEEDLE: &[u8] = b"\nStatus: install ok installed";
+    content
+        .windows(NEEDLE.len())
+        .filter(|w| *w == NEEDLE)
+        .count()
+        + usize::from(content.starts_with(b"Status: install ok installed"))
+}
+
+fn parse_xbps_plist(content: &[u8]) -> usize {
+    const NEEDLE: &[u8] = b"<string>installed</string>";
+    content
+        .windows(NEEDLE.len())
+        .filter(|w| *w == NEEDLE)
+        .count()
+}
+
+fn count_dirs(path: &Path) -> usize {
+    fs::read_dir(path)
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 fn get_packages() -> String {
     let mut parts = Vec::new();
 
     // 1. Pacman
-    if let Ok(entries) = fs::read_dir("/var/lib/pacman/local") {
-        let count = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .count();
-        if count > 0 {
-            parts.push(format!("{} (pacman)", count));
-        }
+    let pacman = count_dirs(Path::new("/var/lib/pacman/local"));
+    if pacman > 0 {
+        parts.push(format!("{} (pacman)", pacman));
     }
 
-    // 2. Dpkg
+    // 2. Dpkg (only actually installed packages)
     if let Ok(content) = fs::read("/var/lib/dpkg/status") {
-        let count = content.windows(9).filter(|w| *w == b"\nPackage:").count()
-            + if content.starts_with(b"Package:") { 1 } else { 0 };
+        let count = parse_dpkg_status(&content);
         if count > 0 {
             parts.push(format!("{} (dpkg)", count));
         }
     }
 
-    // 3. Flatpak
-    let mut flatpak_count = 0;
-    if let Ok(entries) = fs::read_dir("/var/lib/flatpak/app") {
-        flatpak_count += entries.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).count();
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let user_flatpak = Path::new(&home).join(".local/share/flatpak/app");
-        if let Ok(entries) = fs::read_dir(user_flatpak) {
-            flatpak_count += entries.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).count();
+    // 3. RPM (Fedora, RHEL, openSUSE, etc.)
+    if (Path::new("/var/lib/rpm").is_dir() || Path::new("/usr/lib/sysimage/rpm").is_dir())
+        && let Ok(output) = Command::new("rpm")
+            .args(["-qa", "--nodigest", "--nosignature"])
+            .output()
+        && output.status.success()
+    {
+        let count = output.stdout.iter().filter(|&&b| b == b'\n').count();
+        if count > 0 {
+            parts.push(format!("{} (rpm)", count));
         }
+    }
+
+    // 4. Flatpak
+    let mut flatpak_count = count_dirs(Path::new("/var/lib/flatpak/app"));
+    if let Ok(home) = std::env::var("HOME") {
+        flatpak_count += count_dirs(&Path::new(&home).join(".local/share/flatpak/app"));
     }
     if flatpak_count > 0 {
         parts.push(format!("{} (flatpak)", flatpak_count));
     }
 
-    // 4. Snap
+    // 5. Snap (deduplicate revisions by package prefix before '_')
     if let Ok(entries) = fs::read_dir("/var/lib/snapd/snaps") {
-        let count = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().map(|ext| ext == "snap").unwrap_or(false))
-            .count();
-        if count > 0 {
-            parts.push(format!("{} (snap)", count));
+        let mut unique = HashSet::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if let Some(stem) = name.strip_suffix(".snap") {
+                let pkg = stem.split('_').next().unwrap_or(stem);
+                unique.insert(pkg.to_string());
+            }
+        }
+        if !unique.is_empty() {
+            parts.push(format!("{} (snap)", unique.len()));
         }
     }
 
-    // 5. Alpine APK
+    // 6. Alpine APK
     if let Ok(content) = fs::read("/lib/apk/db/installed") {
         let count = content.windows(3).filter(|w| *w == b"\nP:").count()
-            + if content.starts_with(b"P:") { 1 } else { 0 };
+            + usize::from(content.starts_with(b"P:"));
         if count > 0 {
             parts.push(format!("{} (apk)", count));
         }
     }
 
-    // 6. Homebrew
-    for brew_path in ["/home/linuxbrew/.linuxbrew/Cellar", "/opt/homebrew/Cellar"] {
-        if let Ok(entries) = fs::read_dir(brew_path) {
-            let count = entries.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).count();
-            if count > 0 {
-                parts.push(format!("{} (brew)", count));
-                break;
+    // 7. Gentoo Portage
+    if let Ok(categories) = fs::read_dir("/var/db/pkg") {
+        let mut count = 0;
+        for cat in categories.filter_map(|e| e.ok()) {
+            if cat.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                count += count_dirs(&cat.path());
             }
+        }
+        if count > 0 {
+            parts.push(format!("{} (portage)", count));
         }
     }
 
-    // 7. Nix (user profile)
-    if let Ok(home) = std::env::var("HOME") {
-        let nix_bin = Path::new(&home).join(".nix-profile/bin");
-        if let Ok(entries) = fs::read_dir(nix_bin) {
-            let count = entries.filter_map(|e| e.ok()).count();
-            if count > 0 {
-                parts.push(format!("{} (nix)", count));
-            }
-        }
+    // 8. Linuxbrew
+    let brew = count_dirs(Path::new("/home/linuxbrew/.linuxbrew/Cellar"));
+    if brew > 0 {
+        parts.push(format!("{} (brew)", brew));
     }
 
-    // 8. XBPS
+    // 9. Nix (system + user profile)
+    let mut nix_count = 0;
+    if let Ok(entries) = fs::read_dir("/run/current-system/sw/bin") {
+        nix_count += entries.filter_map(|e| e.ok()).count();
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && let Ok(entries) = fs::read_dir(Path::new(&home).join(".nix-profile/bin"))
+    {
+        nix_count += entries.filter_map(|e| e.ok()).count();
+    }
+    if nix_count > 0 {
+        parts.push(format!("{} (nix)", nix_count));
+    }
+
+    // 10. XBPS (Void Linux)
     if let Ok(entries) = fs::read_dir("/var/db/xbps") {
-        let count = entries.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("pkgdb")).count();
+        let mut count = 0;
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("pkgdb")
+                && name_str.ends_with(".plist")
+                && let Ok(content) = fs::read(entry.path())
+            {
+                count += parse_xbps_plist(&content);
+            }
+        }
         if count > 0 {
             parts.push(format!("{} (xbps)", count));
         }
@@ -554,5 +916,111 @@ fn get_packages() -> String {
         "unknown".to_string()
     } else {
         parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_os_release_basic() {
+        let sample = r#"
+# comment
+NAME="EndeavourOS"
+PRETTY_NAME="EndeavourOS Linux"
+ID=endeavouros
+ID_LIKE='arch'
+"#;
+        let (pretty, name, id, like) = parse_os_release(sample);
+        assert_eq!(pretty.as_deref(), Some("EndeavourOS Linux"));
+        assert_eq!(name.as_deref(), Some("EndeavourOS"));
+        assert_eq!(id, "endeavouros");
+        assert_eq!(like, "arch");
+    }
+
+    #[test]
+    fn match_distro_icon_priority() {
+        // ID takes precedence over ID_LIKE
+        let (icon_e, color_e) = match_distro_icon("endeavouros", "arch");
+        assert_eq!((icon_e, color_e), ("", 5));
+
+        let (icon_m, color_m) = match_distro_icon("linuxmint", "ubuntu debian");
+        assert_eq!((icon_m, color_m), ("󰣭", 2));
+
+        // Unknown ID falls back to ID_LIKE
+        let (icon_u, color_u) = match_distro_icon("mycustom", "debian");
+        assert_eq!((icon_u, color_u), ("󰣚", 1));
+    }
+
+    #[test]
+    fn parse_uptime_variants() {
+        assert_eq!(parse_uptime("45.2 90.0").as_deref(), Some("45s"));
+        assert_eq!(parse_uptime("180.0 0.0").as_deref(), Some("3m"));
+        assert_eq!(parse_uptime("7500.0 0.0").as_deref(), Some("2h 5m"));
+        assert_eq!(parse_uptime("90061.0 0.0").as_deref(), Some("1d 1h 1m"));
+        assert_eq!(parse_uptime(""), None);
+    }
+
+    #[test]
+    fn parse_meminfo_values() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         2000000 kB
+MemAvailable:    8192000 kB
+";
+        let mem = parse_meminfo(sample).unwrap();
+        assert!((mem.pct - 50.0).abs() < 0.01);
+        assert!((mem.total_gib - 15.625).abs() < 0.01);
+    }
+
+    #[test]
+    fn parse_dpkg_status_ignores_deinstalled() {
+        let sample = b"\
+Package: bash
+Status: install ok installed
+
+Package: oldpkg
+Status: deinstall ok config-files
+
+Package: coreutils
+Status: install ok installed
+";
+        assert_eq!(parse_dpkg_status(sample), 2);
+    }
+
+    #[test]
+    fn parse_xbps_plist_counts_installed() {
+        let sample = b"<dict><key>state</key><string>installed</string><key>state</key><string>unpacked</string><key>state</key><string>installed</string></dict>";
+        assert_eq!(parse_xbps_plist(sample), 2);
+    }
+
+    #[test]
+    fn parse_ppid_handles_spaces_in_comm() {
+        let stat = "1234 (my weird proc) S 5678 1234 1234 0 -1 4194304";
+        assert_eq!(parse_ppid_from_stat(stat), Some(5678));
+    }
+
+    #[test]
+    fn parse_cpuinfo_cleans_model_and_counts_threads() {
+        let sample = "\
+processor\t: 0
+model name\t: Intel(R) Core(TM) i7-12700H CPU @ 2.30GHz
+
+processor\t: 1
+model name\t: Intel(R) Core(TM) i7-12700H CPU @ 2.30GHz
+";
+        assert_eq!(
+            parse_cpuinfo(sample).as_deref(),
+            Some("Intel Core i7-12700H CPU @ 2.30GHz (2)")
+        );
+    }
+
+    #[test]
+    fn parse_loadavg_formats_three_values() {
+        assert_eq!(
+            parse_loadavg("0.42 0.35 0.28 1/512 9876").as_deref(),
+            Some("0.42, 0.35, 0.28")
+        );
     }
 }

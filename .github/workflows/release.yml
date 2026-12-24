@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl-tools and nfpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools curl ca-certificates
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nfpm
+
+      - name: Build static musl binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Package .pkg.tar.zst, .deb, .rpm
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          VERSION="$VERSION" nfpm package --packager archlinux --config nfpm.yaml --target "dist/cardfetch-${VERSION}-1-x86_64.pkg.tar.zst"
+          VERSION="$VERSION" nfpm package --packager deb --config nfpm.yaml --target "dist/cardfetch_${VERSION}_amd64.deb"
+          VERSION="$VERSION" nfpm package --packager rpm --config nfpm.yaml --target "dist/cardfetch-${VERSION}-1.x86_64.rpm"
+          (cd dist && sha256sum * > SHA256SUMS)
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

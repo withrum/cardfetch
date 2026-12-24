@@ -1,6 +1,6 @@
 [package]
 name = "cardfetch"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "A fast and minimalist system information card CLI tool"
 license = "MIT"

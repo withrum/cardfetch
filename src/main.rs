@@ -1,9 +1,14 @@
 mod card;
+mod config;
 mod info;
 
-use card::{render_card, BorderColor, CardConfig};
+use card::{render_card, render_json};
+use config::{
+    CardConfig, CliAction, default_config_path, find_config_arg, load_config_file, parse_cli,
+};
 use info::SystemInfo;
 use std::env;
+use std::process;
 
 fn print_help() {
     println!(
@@ -14,9 +19,21 @@ fn print_help() {
 
 \x1b[1mOPTIONS:\x1b[0m
     \x1b[36m-b, --border <color>\x1b[0m   Card border color
-                           [options: gray, blue, cyan, magenta, green, yellow, red, white]
+                           [black, red, green, yellow, blue, magenta, purple, cyan, white, gray, grey, dim]
+    \x1b[36m-s, --style <style>\x1b[0m    Border style
+                           [rounded, sharp, double, heavy, ascii, none]
+    \x1b[36m-m, --modules <list>\x1b[0m   Comma-separated modules to display
+                           [os, kernel, uptime, wm, shell, terminal, cpu, pkgs, memory, disk, battery, ip, load]
+    \x1b[36m-d, --disk <path>\x1b[0m      Mount path for disk usage (default: /)
+    \x1b[36m-c, --config <path>\x1b[0m    Path to config file (default: ~/.config/cardfetch/config)
     \x1b[36m-t, --no-title\x1b[0m         Hide user@host title header
     \x1b[36m-p, --palette-all\x1b[0m      Show both normal (0-7) and bright (8-15) palette dots
+    \x1b[36m--no-palette\x1b[0m           Hide color palette dots
+    \x1b[36m--no-icons\x1b[0m             Hide Nerd Font icons
+    \x1b[36m--ascii\x1b[0m                Use ASCII borders, markers, and bars (no Nerd Fonts)
+    \x1b[36m--no-color\x1b[0m             Disable ANSI color output (also honors NO_COLOR and pipes)
+    \x1b[36m--bars\x1b[0m                 Show progress bars for memory and disk usage
+    \x1b[36m--json\x1b[0m                 Output system info as JSON
     \x1b[36m-h, --help\x1b[0m             Print this help message
     \x1b[36m-v, --version\x1b[0m          Print version information
 "
@@ -27,51 +44,58 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut config = CardConfig::default();
 
-    // Check environment variable for border color override
-    if let Ok(val) = env::var("CARDFETCH_BORDER") {
-        if let Some(color) = BorderColor::from_str(&val) {
-            config.border_color = color;
+    // Load config file (explicit -c/--config or default XDG location)
+    let explicit_config = match find_config_arg(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cardfetch: {}", e);
+            process::exit(2);
+        }
+    };
+
+    if let Some(ref path) = explicit_config {
+        if let Err(e) = load_config_file(path, &mut config) {
+            eprintln!("cardfetch: {}", e);
+            process::exit(2);
+        }
+    } else if let Some(path) = default_config_path()
+        && path.is_file()
+        && let Err(e) = load_config_file(&path, &mut config)
+    {
+        eprintln!("cardfetch: {}", e);
+        process::exit(2);
+    }
+
+    let env_border = env::var("CARDFETCH_BORDER").ok();
+    let env_no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } != 0;
+
+    match parse_cli(
+        &args,
+        &mut config,
+        env_border.as_deref(),
+        env_no_color,
+        is_tty,
+    ) {
+        Ok(CliAction::Help) => {
+            print_help();
+            return;
+        }
+        Ok(CliAction::Version) => {
+            println!("cardfetch {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(CliAction::Run) => {}
+        Err(e) => {
+            eprintln!("cardfetch: {}", e);
+            process::exit(2);
         }
     }
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                print_help();
-                return;
-            }
-            "-v" | "--version" => {
-                println!("cardfetch {}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            "-t" | "--no-title" => {
-                config.show_title = false;
-            }
-            "-p" | "--palette-all" => {
-                config.show_bright_palette = true;
-            }
-            "-b" | "--border" => {
-                if i + 1 < args.len() {
-                    i += 1;
-                    if let Some(color) = BorderColor::from_str(&args[i]) {
-                        config.border_color = color;
-                    }
-                }
-            }
-            arg if arg.starts_with("--border=") => {
-                if let Some(color_str) = arg.strip_prefix("--border=") {
-                    if let Some(color) = BorderColor::from_str(color_str) {
-                        config.border_color = color;
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+    let info = SystemInfo::collect(&config.modules, &config.disk_path, config.json);
+    if config.json {
+        print!("{}", render_json(&info));
+    } else {
+        print!("{}", render_card(&info, &config));
     }
-
-    let info = SystemInfo::collect();
-    let card = render_card(&info, &config);
-    print!("{}", card);
 }
