@@ -785,6 +785,95 @@ fn parse_xbps_plist(content: &[u8]) -> usize {
         .count()
 }
 
+fn parse_pacman_db_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "DBPath"
+        {
+            let path = v.trim().trim_end_matches('/');
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn count_pacman_packages() -> usize {
+    let db_path = fs::read_to_string("/etc/pacman.conf")
+        .ok()
+        .and_then(|c| parse_pacman_db_path(&c))
+        .unwrap_or_else(|| "/var/lib/pacman".to_string());
+    let local_dir = Path::new(&db_path).join("local");
+    fs::read_dir(local_dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                        && !e.file_name().to_string_lossy().starts_with('.')
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn is_flatpak_hidden_extension(id: &str) -> bool {
+    id.ends_with(".Locale")
+        || id.ends_with(".Debug")
+        || id.ends_with(".Sources")
+        || id.ends_with(".Docs")
+}
+
+fn count_flatpak_kind(dir: &Path, skip_extensions: bool) -> usize {
+    let Ok(ids) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for id_entry in ids.filter_map(|e| e.ok()) {
+        if !id_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if skip_extensions && is_flatpak_hidden_extension(&id_entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(arches) = fs::read_dir(id_entry.path()) else {
+            continue;
+        };
+        for arch_entry in arches.filter_map(|e| e.ok()) {
+            // Only real directories (automatically skips the `current` symlink)
+            if !arch_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(branches) = fs::read_dir(arch_entry.path()) else {
+                continue;
+            };
+            for branch_entry in branches.filter_map(|e| e.ok()) {
+                if !branch_entry
+                    .file_type()
+                    .map(|t| t.is_dir())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if branch_entry.path().join("active").exists() {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn count_flatpak_root(root: &Path) -> usize {
+    count_flatpak_kind(&root.join("app"), false) + count_flatpak_kind(&root.join("runtime"), true)
+}
+
 fn count_dirs(path: &Path) -> usize {
     fs::read_dir(path)
         .ok()
@@ -801,7 +890,7 @@ fn get_packages() -> String {
     let mut parts = Vec::new();
 
     // 1. Pacman
-    let pacman = count_dirs(Path::new("/var/lib/pacman/local"));
+    let pacman = count_pacman_packages();
     if pacman > 0 {
         parts.push(format!("{} (pacman)", pacman));
     }
@@ -827,10 +916,19 @@ fn get_packages() -> String {
         }
     }
 
-    // 4. Flatpak
-    let mut flatpak_count = count_dirs(Path::new("/var/lib/flatpak/app"));
-    if let Ok(home) = std::env::var("HOME") {
-        flatpak_count += count_dirs(&Path::new(&home).join(".local/share/flatpak/app"));
+    // 4. Flatpak (active app + runtime branches, excluding hidden extensions)
+    let mut flatpak_count = count_flatpak_root(Path::new("/var/lib/flatpak"));
+    let user_flatpak_root = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|xdg| Path::new(&xdg).join("flatpak"))
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| Path::new(&home).join(".local/share/flatpak"))
+        });
+    if let Some(ref root) = user_flatpak_root {
+        flatpak_count += count_flatpak_root(root);
     }
     if flatpak_count > 0 {
         parts.push(format!("{} (flatpak)", flatpak_count));
@@ -1022,5 +1120,53 @@ model name\t: Intel(R) Core(TM) i7-12700H CPU @ 2.30GHz
             parse_loadavg("0.42 0.35 0.28 1/512 9876").as_deref(),
             Some("0.42, 0.35, 0.28")
         );
+    }
+
+    #[test]
+    fn parse_pacman_db_path_works() {
+        assert_eq!(
+            parse_pacman_db_path("#DBPath = /custom/pacman/\nRootDir = /\n"),
+            None
+        );
+        assert_eq!(
+            parse_pacman_db_path("DBPath = /custom/pacman/\n").as_deref(),
+            Some("/custom/pacman")
+        );
+    }
+
+    #[test]
+    fn count_flatpak_root_matches_active_branches_and_skips_locale() {
+        let base =
+            std::env::temp_dir().join(format!("cardfetch-flatpak-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1 active app
+        let app_branch = base.join("app/org.example.App/x86_64/stable");
+        fs::create_dir_all(&app_branch).unwrap();
+        fs::write(app_branch.join("active"), b"").unwrap();
+        // `current` dir/symlink must not double-count
+        let _ =
+            std::os::unix::fs::symlink("x86_64/stable", base.join("app/org.example.App/current"));
+
+        // 2 active runtime branches
+        for b in ["25.08", "26.08"] {
+            let rt_branch = base
+                .join("runtime/org.freedesktop.Platform.GL.default/x86_64")
+                .join(b);
+            fs::create_dir_all(&rt_branch).unwrap();
+            fs::write(rt_branch.join("active"), b"").unwrap();
+        }
+
+        // Hidden extension (.Locale) must be skipped
+        let loc_branch = base.join("runtime/org.gnome.Platform.Locale/x86_64/51");
+        fs::create_dir_all(&loc_branch).unwrap();
+        fs::write(loc_branch.join("active"), b"").unwrap();
+
+        // Branch without `active` must be skipped
+        let inactive_branch = base.join("runtime/org.example.Inactive/x86_64/1.0");
+        fs::create_dir_all(&inactive_branch).unwrap();
+
+        assert_eq!(count_flatpak_root(&base), 3);
+        let _ = fs::remove_dir_all(&base);
     }
 }
